@@ -134,12 +134,33 @@ stages:
             testRunTitle: '$(Agent.OS) - $(Build.BuildNumber)[$(Agent.JobName)] - Python $(python.version)'
           condition: succeededOrFailed()
 
+  # NOTE ON THIS STAGE (as of the AOT-compiled-kernels change): glasbey now
+  # ships a compiled extension (glasbey._kernels -- see
+  # glasbey/_kernels_src.py and setup.py). A wheel built on one
+  # platform/CPython version only installs on that exact platform/version,
+  # unlike the previous pure-Python "any" wheel this stage used to build
+  # (single job, ubuntu-latest, Python 3.13). This stage is restructured
+  # into: a fast version-check gate, a sdist build (unaffected -- no
+  # compiled artifact in an sdist), a per-OS wheel-build matrix using
+  # cibuildwheel (needed for manylinux compliance -- PyPI rejects a plain
+  # "linux_x86_64"-tagged wheel once there's a compiled extension, only
+  # manylinux/musllinux tags), and a final job that uploads everything.
+  #
+  # UNVALIDATED: the BuildWheels job below has not been run against real
+  # Azure Pipelines infrastructure -- it's a best-effort draft, not a
+  # tested one. cibuildwheel is most commonly used with GitHub Actions,
+  # which auto-provisions every target CPython version; on Azure Pipelines
+  # hosted images this may need iteration to confirm cibuildwheel can
+  # find/install every cp310-cp314 interpreter on each OS, and numba/
+  # llvmlite wheel availability for the newest supported Python (3.14) on
+  # every platform is not guaranteed. See PR description for the full list
+  # of things to double check before trusting this stage.
   - stage: BuildPublishArtifact
     dependsOn: RunAllTests
     condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/release-'), eq(variables.triggeredByPullRequest, false))
     jobs:
-      - job: BuildArtifacts
-        displayName: Build source dists and wheels    
+      - job: CheckVersionTag
+        displayName: 'Check git tag matches package version'
         pool:
           vmImage: 'ubuntu-latest'
         steps:
@@ -151,33 +172,142 @@ stages:
         - script: |
             python -m pip install --upgrade pip
             python -m pip install -U uv
-            uv sync
-          displayName: 'Install dependencies'
-
-        - script: |
-            uv build --no-sources --sdist --wheel
-          displayName: 'Build package'
+          displayName: 'Install uv'
 
         - bash: |
-            export PACKAGE_VERSION="$(uv version --short)"
-            echo "Package Version: ${PACKAGE_VERSION}"
-            echo "##vso[task.setvariable variable=packageVersionFormatted;]release-${PACKAGE_VERSION}"
+            PACKAGE_VERSION="$(uv version --short)"
+            echo "Package version: ${PACKAGE_VERSION}"
+            echo "##vso[task.setvariable variable=packageVersionFormatted]release-${PACKAGE_VERSION}"
           displayName: 'Get package version'
 
         - script: |
-            echo "Version in git tag $(Build.SourceBranchName) does not match version derived from setup.py $(packageVersionFormatted)"
+            echo "Git tag $(Build.SourceBranchName) does not match package version $(packageVersionFormatted)"
             exit 1
-          displayName: Raise error if version doesnt match tag
+          displayName: 'Fail if git tag does not match package version'
           condition: and(succeeded(), ne(variables['Build.SourceBranchName'], variables['packageVersionFormatted']))
+
+      # No compiled artifact ends up in an sdist -- unaffected by the AOT
+      # change. Split into its own job (was a step in the old single-job
+      # BuildArtifacts) purely so it runs in parallel with the slower
+      # wheel matrix below.
+      - job: BuildSdist
+        displayName: 'Build source distribution'
+        dependsOn: CheckVersionTag
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+        - task: UsePythonVersion@0
+          inputs:
+            versionSpec: '3.13'
+          displayName: 'Use Python 3.13'
+
+        - script: |
+            python -m pip install --upgrade pip
+            python -m pip install -U uv
+            uv build --no-sources --sdist
+          displayName: 'Build sdist'
+
+        - task: PublishPipelineArtifact@1
+          inputs:
+            targetPath: 'dist'
+            artifact: 'sdist'
+          displayName: 'Publish sdist artifact'
+
+      - job: BuildWheels
+        displayName: 'Build wheels (cibuildwheel)'
+        dependsOn: CheckVersionTag
+        strategy:
+          matrix:
+            linux:
+              imageName: 'ubuntu-latest'
+            mac:
+              imageName: 'macOS-latest'
+            windows:
+              imageName: 'windows-latest'
+        pool:
+          vmImage: $(imageName)
+        steps:
+        - task: UsePythonVersion@0
+          inputs:
+            versionSpec: '3.13'
+          displayName: 'Use Python 3.13 (to run cibuildwheel itself)'
+
+        # Same macOS-only LLVM bootstrap as the RunAllTests stage above:
+        # llvmlite builds from source on macOS and needs LLVM_CONFIG
+        # pointed at a real LLVM install. Not needed on Linux
+        # (cibuildwheel's manylinux containers get prebuilt llvmlite
+        # wheels) or Windows (prebuilt wheels available there too) -- this
+        # mirrors why the existing RunAllTests LLVM steps are also
+        # macOS-only.
+        - script: |
+            brew install llvm@20
+            brew link --force --overwrite llvm@20
+          displayName: 'Install LLVM via Homebrew (macOS only)'
+          condition: eq(variables['Agent.OS'], 'Darwin')
+
+        - script: |
+            LLVM_PREFIX=$(brew --prefix llvm@20)
+            echo "##vso[task.setvariable variable=LLVM_CONFIG]$LLVM_PREFIX/bin/llvm-config"
+            echo "##vso[task.setvariable variable=CMAKE_PREFIX_PATH]$LLVM_PREFIX/lib/cmake"
+          displayName: 'Configure LLVM environment variables (macOS only)'
+          condition: eq(variables['Agent.OS'], 'Darwin')
+
+        - script: |
+            python -m pip install --upgrade pip
+            python -m pip install cibuildwheel
+          displayName: 'Install cibuildwheel'
+
+        - script: |
+            python -m cibuildwheel --output-dir wheelhouse
+          displayName: 'Build wheels with cibuildwheel'
+          env:
+            # cibuildwheel builds each target Python version in its own
+            # isolated environment and doesn't inherit pipeline
+            # task-set variables directly -- CIBW_ENVIRONMENT_MACOS is
+            # how it expects build-time env vars forwarded in. Harmless
+            # no-op on Linux/Windows legs of this matrix.
+            CIBW_ENVIRONMENT_MACOS: 'LLVM_CONFIG=$(LLVM_CONFIG) CMAKE_PREFIX_PATH=$(CMAKE_PREFIX_PATH)'
+
+        - task: PublishPipelineArtifact@1
+          inputs:
+            targetPath: 'wheelhouse'
+            artifact: 'wheels-$(Agent.OS)'
+          displayName: 'Publish wheel artifacts'
+
+      - job: PublishToPyPI
+        displayName: 'Upload sdist + wheels to PyPI'
+        dependsOn:
+          - CheckVersionTag
+          - BuildSdist
+          - BuildWheels
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+        - task: UsePythonVersion@0
+          inputs:
+            versionSpec: '3.13'
+          displayName: 'Use Python 3.13'
+
+        - task: DownloadPipelineArtifact@2
+          inputs:
+            path: 'dist_downloaded'
+          displayName: 'Download all sdist/wheel artifacts'
+
+        - script: |
+            mkdir -p dist
+            find dist_downloaded -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
+            ls -la dist
+          displayName: 'Flatten downloaded artifacts'
 
         - task: DownloadSecureFile@1
           name: PYPIRC_CONFIG
           displayName: 'Download pypirc'
           inputs:
-            secureFile: 'pypirc'  
+            secureFile: 'pypirc'
 
         - script: |
-            uvx twine check dist/*
-            uvx twine upload --repository pypi --config-file $(PYPIRC_CONFIG.secureFilePath) dist/*
+            python -m pip install --upgrade pip
+            python -m pip install twine
+            twine check dist/*
+            twine upload --repository pypi --config-file $(PYPIRC_CONFIG.secureFilePath) dist/*
           displayName: 'Upload to PyPI'
-          condition: and(succeeded(), eq(variables['Build.SourceBranchName'], variables['packageVersionFormatted']))
