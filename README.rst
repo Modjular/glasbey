@@ -101,7 +101,6 @@ Installation
 
 Glasbey requires:
 
- * numba
  * numpy
  * colorspacious
  * matplotlib

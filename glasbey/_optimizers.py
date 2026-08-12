@@ -1,10 +1,11 @@
 import numpy as np
-import numba
 import colorspacious
 from sklearn.metrics import pairwise_distances
 from sklearn.neighbors import NearestNeighbors
 
 from typing import Optional, List, Literal
+
+from ._kernels import closest_pair_in_palette as _closest_pair_in_palette_kernel
 
 BLACK = colorspacious.cspace_convert([0, 0, 0], "sRGB1", "CAM02-UCS")
 WHITE = colorspacious.cspace_convert([1, 1, 1], "sRGB1", "CAM02-UCS")
@@ -43,38 +44,34 @@ def optimize_endpoint_color(
     return color
 
 
-@numba.njit()
+def _movable_colors_to_mask(n, movable_colors):
+    if movable_colors is None:
+        return np.ones(n, dtype=np.bool_)
+    mask = np.zeros(n, dtype=np.bool_)
+    mask[list(movable_colors)] = True
+    return mask
+
+
 def closest_pair_in_palette(cam_palette, movable_colors=None):
     """
     Find the closest pair, and the distance they are apart in
     the given palette. If movable_colors is provided, ensures that
     at least one color in the pair is movable.
+
+    Thin wrapper around the ahead-of-time compiled kernel in
+    glasbey._kernels (see _kernels_src.py). The kernel takes a boolean
+    "movable_mask" rather than an optional list of indices -- an AOT
+    export needs one fixed signature, so a mask sidesteps needing
+    Optional/reflected-list typing, and as a side effect turns each
+    `i not in movable_colors` membership check from O(k) into O(1)
+    (all-True reproduces the movable_colors=None/"everything movable"
+    behavior exactly, since the original skip condition requires both
+    i and j to be non-movable).
     """
-    min_dist = np.inf
-    closest_pair = (-1, -1)
-
-    for i in range(cam_palette.shape[0]):
-        for j in range(i + 1, cam_palette.shape[0]):
-            # Skip if neither color is movable when movable_colors is specified
-            if (
-                movable_colors is not None
-                and i not in movable_colors
-                and j not in movable_colors
-            ):
-                continue
-
-            color1 = cam_palette[i]
-            color2 = cam_palette[j]
-
-            # Calculate the distance between the two colors
-            dist = np.sqrt(np.sum((color1 - color2) ** 2))
-
-            # If the distance is less than the current minimum, update the palette
-            if dist < min_dist:
-                min_dist = dist
-                closest_pair = (i, j)
-
-    return closest_pair, min_dist
+    mask = _movable_colors_to_mask(cam_palette.shape[0], movable_colors)
+    palette = np.ascontiguousarray(cam_palette, dtype=np.float32)
+    i, j, dist = _closest_pair_in_palette_kernel(palette, mask)
+    return (i, j), float(dist)
 
 
 def find_best_replacement(

@@ -1,5 +1,12 @@
 [build-system]
-requires = ["setuptools>=61.2"]
+# numba is a build-time-only dependency: it ahead-of-time compiles
+# glasbey/_kernels_src.py into the glasbey._kernels extension (see
+# setup.py). The resulting wheel has no numba/llvmlite runtime
+# dependency. Pinned below numba's next major release as a safety net
+# since numba.pycc (the AOT compiler used here) is pending deprecation
+# upstream -- see benchmarks/aot_prototype/README.md for the full
+# writeup and verification of this approach.
+requires = ["setuptools>=61.2", "numba>=0.56,<0.62"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -23,7 +30,6 @@ urls = {Homepage = "https://github.com/lmcinnes"}
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.21",
-    "numba>=0.56",
     "colorspacious>=1.1",
     "matplotlib>=3.5",
     "scikit-learn>=1.1",
